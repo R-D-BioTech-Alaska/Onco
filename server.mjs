@@ -2,6 +2,8 @@ import http from "node:http";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import os from "node:os";
+import { constants as fsConstants } from "node:fs";
 import { randomBytes, createHash, createHmac, timingSafeEqual, scrypt as scryptCallback } from "node:crypto";
 import { promisify } from "node:util";
 import mysql from "mysql2/promise";
@@ -10,6 +12,35 @@ import { loadPyodide } from "pyodide";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const QSA_BINARY = path.join(ROOT,"native","onco_qsa_cli");
+let QSA_EXECUTABLE = QSA_BINARY;
+let qsaPrepareTask = null;
+async function prepareQsaBinary() {
+  if (!qsaPrepareTask) {
+    qsaPrepareTask = (async () => {
+      await fs.access(QSA_BINARY);
+      const candidates = [
+        path.join(os.tmpdir(),"oncoforge-qsa-"+process.pid),
+        path.join(process.env.HOME || os.tmpdir(),".cache","oncoforge","qsa-"+process.pid)
+      ];
+      let lastError = null;
+      for (const destination of candidates) {
+        try {
+          await fs.mkdir(path.dirname(destination),{recursive:true,mode:0o700});
+          await fs.copyFile(QSA_BINARY,destination);
+          await fs.chmod(destination,0o700);
+          await fs.access(destination,fsConstants.X_OK);
+          QSA_EXECUTABLE = destination;
+          return destination;
+        } catch (error) {
+          lastError = error;
+          await fs.rm(destination,{force:true}).catch(()=>undefined);
+        }
+      }
+      throw new Error("QSA executable could not be prepared in an executable Hostinger directory: "+String(lastError?.message||lastError||"unknown error"));
+    })().catch(error => { qsaPrepareTask = null; throw error; });
+  }
+  return qsaPrepareTask;
+}
 const PORT = Number(process.env.PORT || 3000);
 const PREFIX = "/lab/oncoforge/api";
 const API_KEY = process.env.ONCOFORGE_API_KEY || "";
@@ -35,7 +66,7 @@ const safeReturn = value => {
 };
 const sqlTime = value => new Date(String(value).replace(" ", "T") + (String(value).endsWith("Z") ? "" : "Z")).getTime();
 function runNativeQsa(qubits,marked,unmarked,iterations) {
-  const result=spawnSync(QSA_BINARY,[String(Number(qubits)),String(Number(marked)),String(Number(unmarked)),String(Number(iterations))],{
+  const result=spawnSync(QSA_EXECUTABLE,[String(Number(qubits)),String(Number(marked)),String(Number(unmarked)),String(Number(iterations))],{
     encoding:"utf8",
     timeout:15000,
     maxBuffer:1024*1024
@@ -207,7 +238,8 @@ async function initPython() {
       py.globals.set("onco_output",process.env.ONCOFORGE_OUTPUT_DIR||"/tmp/oncoforge-output");
       py.globals.set("onco_origin",ORIGIN);
       let qsaAvailable=false;
-      try { await fs.access(QSA_BINARY); qsaAvailable=true; } catch {}
+      try { await prepareQsaBinary(); qsaAvailable=true; }
+      catch(error) { console.error("OncoForge QSA native bridge unavailable:",error?.stack||String(error)); }
       py.globals.set("onco_qsa_available",qsaAvailable);
       py.globals.set("onco_qsa_native",runNativeQsa);
       console.log("OncoForge QSA native bridge:",qsaAvailable?"available":"not installed; classical fallback active");
@@ -266,7 +298,7 @@ async function api(req,res,url,route) {
     await db();
     const e=enginePayload(await engine("GET","/health"));
     let qsaNativeAvailable=false,qsaNativeTest="not_available";
-    try{await fs.access(QSA_BINARY);qsaNativeAvailable=true;}catch{}
+    try{await prepareQsaBinary();qsaNativeAvailable=true;}catch(error){console.error("OncoForge QSA native bridge preparation failed:",error?.stack||String(error));}
     if(qsaNativeAvailable){
       try{
         const nativeProbability=runNativeQsa(2,1,3,1);
