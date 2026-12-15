@@ -26,8 +26,7 @@ int main(int argc, char** argv) {
         }
 
         const std::uint64_t class_counts[2] = {marked, unmarked};
-        qstate_symmetry_handle state =
-            qstate_symmetry_create_count_only(qubits, class_counts, 2);
+        auto state = qstate_symmetry_create_count_only(qubits, class_counts, 2);
         if (!state) {
             const char* error = qstate_last_error();
             std::cerr << (error ? error : "QSA symmetry-state creation failed");
