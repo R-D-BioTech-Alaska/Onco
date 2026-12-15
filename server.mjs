@@ -264,9 +264,12 @@ async function api(req,res,url,route) {
   if(method==="GET"&&r==="/health"){
     await db();
     const e=enginePayload(await engine("GET","/health"));
-    let qsaNativeAvailable=false;
+    let qsaNativeAvailable=false,qsaNativeTest="not_available";
     try{await fs.access(QSA_BINARY);qsaNativeAvailable=true;}catch{}
-    return send(res,200,{ok:true,service:"oncoforge-api",api_version:"0.7.0",database:"ready",engine_status:e.status<400?"online":"offline",qsa_native_available:qsaNativeAvailable,engine:e.data});
+    if(qsaNativeAvailable){
+      try{qsaNativeTest=Math.abs(runNativeQsa(2,1,3,1)-1)<=1e-12?"pass":"fail";}catch{qsaNativeTest="fail";}
+    }
+    return send(res,200,{ok:true,service:"oncoforge-api",api_version:"0.7.0",database:"ready",engine_status:e.status<400?"online":"offline",qsa_native_available:qsaNativeAvailable,qsa_native_test:qsaNativeTest,engine:e.data});
   }
   if(method==="GET"&&r==="/profiles"){const e=enginePayload(await engine("GET","/profiles"));return send(res,e.status,e.data);}
   if(method==="GET"&&r==="/auth/sso/start"){
