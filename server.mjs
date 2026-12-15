@@ -264,11 +264,14 @@ async function api(req,res,url,route) {
   if(method==="GET"&&r==="/health"){
     await db();
     const e=enginePayload(await engine("GET","/health"));
-    return send(res,200,{ok:true,service:"oncoforge-api",api_version:"0.7.0",database:"ready",engine_status:e.status<400?"online":"offline",engine:e.data});
+    let qsaNativeAvailable=false;
+    try{await fs.access(QSA_BINARY);qsaNativeAvailable=true;}catch{}
+    return send(res,200,{ok:true,service:"oncoforge-api",api_version:"0.7.0",database:"ready",engine_status:e.status<400?"online":"offline",qsa_native_available:qsaNativeAvailable,engine:e.data});
   }
   if(method==="GET"&&r==="/profiles"){const e=enginePayload(await engine("GET","/profiles"));return send(res,e.status,e.data);}
   if(method==="GET"&&r==="/auth/sso/start"){
-    if(String(process.env.PSH_OAUTH_CLIENT_ID||PSH_CLIENT_ID)!==PSH_CLIENT_ID)throw new E(503,"Public Science Hub SSO client configuration is invalid.","sso");
+    await limit(req,"sso_start",30,3600);
+    await q("DELETE FROM of_oauth_states WHERE expires_at<UTC_TIMESTAMP(3)");
     const state=randomBytes(32).toString("hex");
     const verifier=randomBytes(32).toString("base64url");
     const challenge=createHash("sha256").update(verifier).digest("base64url");
