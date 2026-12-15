@@ -121,6 +121,14 @@ function originCheck(req) {
     catch{throw new E(403,"A same-origin request is required.","origin");}
   }
 }
+function authorized(req) {
+  const header=String(req.headers.authorization||"");
+  if(!header.startsWith("Bearer ")||API_KEY.length<32)return false;
+  const supplied=Buffer.from(header.slice(7));
+  const expected=Buffer.from(API_KEY);
+  return supplied.length===expected.length&&timingSafeEqual(supplied,expected);
+}
+
 async function body(req,max=3145728) {
   const chunks=[];let n=0;
   for await(const c of req){n+=c.length;if(n>max)throw new E(413,"Request body is too large.","invalid");chunks.push(c);}
@@ -260,6 +268,7 @@ async function dashboard(user,selected) {
 async function api(req,res,url,route) {
   const method=req.method.toUpperCase(),r=route.replace(/\/+$/,"")||"/";
   if(method==="OPTIONS"){res.writeHead(204,{"Access-Control-Allow-Origin":ORIGIN,"Access-Control-Allow-Methods":"GET, POST, DELETE, OPTIONS","Access-Control-Allow-Headers":"Content-Type, Authorization","Vary":"Origin","Content-Length":"0"});return res.end();}
+  if(!authorized(req))return send(res,401,{ok:false,error:"Unauthorized.",code:"auth"});
   if(["POST","PUT","PATCH","DELETE"].includes(method))originCheck(req);
   if(method==="GET"&&r==="/health"){
     await db();
