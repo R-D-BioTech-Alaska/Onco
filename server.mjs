@@ -94,11 +94,14 @@ async function session(req) {
   if(now-seen>300000)await q("UPDATE of_sessions SET last_seen_at=UTC_TIMESTAMP(3) WHERE id=?",[row.sid]);
   return {id:row.sid,csrf:row.csrf_token,user:{id:row.user_id,email:row.email,display_name:row.display_name,role:row.role,created_at:row.user_created_at}};
 }
-function authKey(req) {
-  const h=String(req.headers.authorization||"");
-  if(!h.startsWith("Bearer ")||API_KEY.length<32)return false;
-  const a=Buffer.from(h.slice(7)),b=Buffer.from(API_KEY);
-  return a.length===b.length&&timingSafeEqual(a,b);
+function originCheck(req) {
+  const origin=String(req.headers.origin||"");
+  if(origin&&origin!==ORIGIN)throw new E(403,"Request origin is not permitted.","origin");
+  if(!origin){
+    const referer=String(req.headers.referer||"");
+    try{if(!referer||new URL(referer).origin!==ORIGIN)throw new Error("bad origin");}
+    catch{throw new E(403,"A same-origin request is required.","origin");}
+  }
 }
 async function body(req,max=3145728) {
   const chunks=[];let n=0;
@@ -208,7 +211,7 @@ async function dashboard(user,selected) {
 async function api(req,res,url,route) {
   const method=req.method.toUpperCase(),r=route.replace(/\/+$/,"")||"/";
   if(method==="OPTIONS"){res.writeHead(204,{"Access-Control-Allow-Origin":ORIGIN,"Access-Control-Allow-Methods":"GET, POST, DELETE, OPTIONS","Access-Control-Allow-Headers":"Content-Type, Authorization","Vary":"Origin","Content-Length":"0"});return res.end();}
-  if(!authKey(req))return send(res,401,{ok:false,error:"Unauthorized.",code:"auth"});
+  if(["POST","PUT","PATCH","DELETE"].includes(method))originCheck(req);
   if(method==="GET"&&r==="/health"){
     await db();
     const e=enginePayload(await engine("GET","/health"));
