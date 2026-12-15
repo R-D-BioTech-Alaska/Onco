@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import os from "node:os";
 import { constants as fsConstants } from "node:fs";
-import { randomBytes, createHash, createHmac, timingSafeEqual, scrypt as scryptCallback } from "node:crypto";
+import { randomBytes, createHash, createHmac, createCipheriv, createDecipheriv, timingSafeEqual, scrypt as scryptCallback } from "node:crypto";
 import { promisify } from "node:util";
 import mysql from "mysql2/promise";
 import { spawnSync } from "node:child_process";
@@ -99,9 +99,12 @@ async function db() {
         "CREATE TABLE IF NOT EXISTS of_runs(id CHAR(32) PRIMARY KEY,project_id CHAR(32) NOT NULL,owner_id CHAR(32) NOT NULL,engine_run_id VARCHAR(100) NULL,status VARCHAR(24) NOT NULL,evidence_file_name VARCHAR(255) NOT NULL DEFAULT 'evidence.json',origin VARCHAR(40) NOT NULL DEFAULT 'user-provided',input_json LONGTEXT NOT NULL,report_json LONGTEXT NULL,error_text TEXT NULL,created_at DATETIME(3) NOT NULL,updated_at DATETIME(3) NOT NULL,KEY ix_of_run_project(project_id,created_at),CONSTRAINT fk_of_run_project FOREIGN KEY(project_id) REFERENCES of_projects(id) ON DELETE CASCADE,CONSTRAINT fk_of_run_owner FOREIGN KEY(owner_id) REFERENCES of_users(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
         "CREATE TABLE IF NOT EXISTS of_audit(id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,actor_id CHAR(32) NULL,event VARCHAR(80) NOT NULL,object_type VARCHAR(40) NOT NULL,object_id VARCHAR(80) NOT NULL,details_json LONGTEXT NULL,created_at DATETIME(3) NOT NULL,KEY ix_of_audit_actor(actor_id,created_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
         "CREATE TABLE IF NOT EXISTS of_rate_limits(bucket CHAR(64) NOT NULL,window_start BIGINT NOT NULL,hits INT UNSIGNED NOT NULL,PRIMARY KEY(bucket,window_start)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-        "CREATE TABLE IF NOT EXISTS of_oauth_states(id CHAR(32) PRIMARY KEY,provider VARCHAR(32) NOT NULL,state_hash CHAR(64) NOT NULL,nonce VARCHAR(128) NOT NULL,code_verifier VARCHAR(128) NOT NULL,return_to VARCHAR(512) NOT NULL,created_at DATETIME(3) NOT NULL,expires_at DATETIME(3) NOT NULL,UNIQUE KEY uq_of_oauth_state(state_hash)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        "CREATE TABLE IF NOT EXISTS of_oauth_states(id CHAR(32) PRIMARY KEY,provider VARCHAR(32) NOT NULL,state_hash CHAR(64) NOT NULL,nonce VARCHAR(128) NOT NULL,code_verifier VARCHAR(128) NOT NULL,return_to VARCHAR(512) NOT NULL,context_json TEXT NULL,created_at DATETIME(3) NOT NULL,expires_at DATETIME(3) NOT NULL,UNIQUE KEY uq_of_oauth_state(state_hash)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS of_integrations(id CHAR(32) PRIMARY KEY,owner_id CHAR(32) NOT NULL,provider VARCHAR(32) NOT NULL,external_project_id CHAR(32) NOT NULL,external_project_title VARCHAR(200) NOT NULL,label VARCHAR(140) NOT NULL,endpoint VARCHAR(255) NOT NULL,encrypted_token MEDIUMTEXT NOT NULL,token_fingerprint CHAR(16) NOT NULL,scopes_json TEXT NOT NULL,tools_json MEDIUMTEXT NOT NULL,status VARCHAR(24) NOT NULL DEFAULT 'active',created_at DATETIME(3) NOT NULL,updated_at DATETIME(3) NOT NULL,expires_at DATETIME(3) NULL,last_used_at DATETIME(3) NULL,UNIQUE KEY uq_of_integration_project(owner_id,provider,external_project_id),KEY ix_of_integrations_owner(owner_id,status),CONSTRAINT fk_of_integration_owner FOREIGN KEY(owner_id) REFERENCES of_users(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
       ];
       for (const sql of ddl) await p.query(sql);
+      try { await p.query("ALTER TABLE of_oauth_states ADD COLUMN context_json TEXT NULL"); }
+      catch (error) { if (error.code !== "ER_DUP_FIELDNAME") throw error; }
       await p.query("DELETE FROM of_sessions WHERE expires_at < UTC_TIMESTAMP(3)");
     })().catch(e => { schemaTask = null; throw e; });
   }
@@ -112,6 +115,87 @@ async function q(sql, values = []) { const [rows] = await (await db()).execute(s
 async function audit(uid,event,type,object,details={}) {
   await q("INSERT INTO of_audit(actor_id,event,object_type,object_id,details_json,created_at) VALUES(?,?,?,?,?,UTC_TIMESTAMP(3))",[uid||null,event,type,object,JSON.stringify(details)]);
 }
+function integrationEncryptionKey() {
+  if(API_KEY.length<32)throw new E(503,"OncoForge integration encryption is not configured.","service");
+  return createHash("sha256").update(API_KEY).digest();
+}
+function encryptIntegrationToken(token) {
+  const iv=randomBytes(12);
+  const cipher=createCipheriv("aes-256-gcm",integrationEncryptionKey(),iv);
+  const encrypted=Buffer.concat([cipher.update(String(token),"utf8"),cipher.final()]);
+  return Buffer.concat([iv,cipher.getAuthTag(),encrypted]).toString("base64url");
+}
+function decryptIntegrationToken(value) {
+  try {
+    const raw=Buffer.from(String(value||""),"base64url");
+    if(raw.length<29)throw new Error("Encrypted integration token is invalid.");
+    const decipher=createDecipheriv("aes-256-gcm",integrationEncryptionKey(),raw.subarray(0,12));
+    decipher.setAuthTag(raw.subarray(12,28));
+    return Buffer.concat([decipher.update(raw.subarray(28)),decipher.final()]).toString("utf8");
+  } catch {
+    throw new E(503,"The stored Public Science Hub connection cannot be decrypted. Reconnect the project.","integration");
+  }
+}
+async function pshMcpRequest(token,method,params={}) {
+  const response=await fetch("https://publicsciencehub.org/mcp/",{
+    method:"POST",
+    headers:{
+      "Authorization":"Bearer "+String(token),
+      "Content-Type":"application/json",
+      "Accept":"application/json",
+      "MCP-Protocol-Version":"2025-03-26"
+    },
+    body:JSON.stringify({jsonrpc:"2.0",id:id(),method,params}),
+    signal:AbortSignal.timeout(20000)
+  });
+  let payload={};try{payload=await response.json();}catch{}
+  if(!response.ok||payload.error) {
+    const message=String(payload.error?.message||payload.error||"Public Science Hub tool request failed.");
+    throw new E(response.status===401?401:(response.status===403?403:502),message,"psh_mcp");
+  }
+  return payload.result||{};
+}
+async function verifyPshMcpToken(token) {
+  if(!/^pshmcp_[a-f0-9]{64}$/.test(String(token||"")))throw new E(401,"Public Science Hub did not return a valid project token.","integration");
+  await pshMcpRequest(token,"initialize",{protocolVersion:"2025-03-26",capabilities:{},clientInfo:{name:"OncoForge",version:"0.7.0"}});
+  const listed=await pshMcpRequest(token,"tools/list");
+  const projectResult=await pshMcpRequest(token,"tools/call",{name:"psh_get_project",arguments:{}});
+  if(projectResult.isError)throw new E(502,"Public Science Hub could not verify the connected project.","integration");
+  const project=projectResult.structuredContent||{};
+  const tools=Array.isArray(listed.tools)?listed.tools:[];
+  if(!/^[a-f0-9]{32}$/.test(String(project.id||""))||!String(project.title||"").trim()||!tools.length)throw new E(502,"Public Science Hub returned incomplete project connection details.","integration");
+  return {project,tools};
+}
+async function storePshIntegration(ownerId,mcp) {
+  if(!mcp||!/^pshmcp_[a-f0-9]{64}$/.test(String(mcp.token||"")))throw new E(401,"Public Science Hub did not return a project-scoped token.","integration");
+  const verified=await verifyPshMcpToken(mcp.token);
+  const project=verified.project;
+  if(String(mcp.project_id||"")!==String(project.id))throw new E(502,"Public Science Hub project identity did not match the authorization response.","integration");
+  const scopes=Array.isArray(mcp.scopes)?mcp.scopes.filter(x=>["read","write","publication_propose"].includes(x)):[];
+  if(!scopes.includes("read"))throw new E(502,"The Public Science Hub connection has no read permission.","integration");
+  const expiresAt=mcp.expires_at?new Date(mcp.expires_at):null;
+  if(expiresAt&&!Number.isFinite(expiresAt.getTime()))throw new E(502,"Public Science Hub returned an invalid token expiry.","integration");
+  const now=new Date(),encrypted=encryptIntegrationToken(mcp.token),fingerprint=sha(mcp.token).slice(0,16);
+  await q(
+    "INSERT INTO of_integrations(id,owner_id,provider,external_project_id,external_project_title,label,endpoint,encrypted_token,token_fingerprint,scopes_json,tools_json,status,created_at,updated_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,'active',?,?,?) ON DUPLICATE KEY UPDATE external_project_title=VALUES(external_project_title),label=VALUES(label),endpoint=VALUES(endpoint),encrypted_token=VALUES(encrypted_token),token_fingerprint=VALUES(token_fingerprint),scopes_json=VALUES(scopes_json),tools_json=VALUES(tools_json),status='active',updated_at=VALUES(updated_at),expires_at=VALUES(expires_at)",
+    [id(),ownerId,"publicsciencehub",project.id,String(project.title).slice(0,200),"Public Science Hub · "+String(project.title).slice(0,110),"https://publicsciencehub.org/mcp/",encrypted,fingerprint,JSON.stringify(scopes),JSON.stringify(verified.tools),now,now,expiresAt]
+  );
+  const rows=await q("SELECT id,external_project_id,external_project_title,label,scopes_json,tools_json,created_at,updated_at,expires_at,last_used_at FROM of_integrations WHERE owner_id=? AND provider='publicsciencehub' AND external_project_id=? LIMIT 1",[ownerId,project.id]);
+  const saved=rows[0];
+  await audit(ownerId,"integration_connected","integration",saved.id,{provider:"publicsciencehub",project_id:project.id,scopes});
+  return {
+    id:saved.id,
+    provider:"publicsciencehub",
+    projectId:saved.external_project_id,
+    projectTitle:saved.external_project_title,
+    label:saved.label,
+    scopes:JSON.parse(saved.scopes_json||"[]"),
+    tools:JSON.parse(saved.tools_json||"[]"),
+    expiresAt:saved.expires_at,
+    createdAt:saved.created_at
+  };
+}
+
 async function limit(req,scope,max,seconds) {
   const secret = process.env.SESSION_SECRET || API_KEY;
   const ip = String(req.headers["x-forwarded-for"]||req.socket.remoteAddress||"unknown").split(",")[0].trim();
