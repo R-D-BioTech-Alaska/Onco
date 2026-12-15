@@ -1,0 +1,14 @@
+{
+  "name": "oncoforge-engine-hostinger",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "node -e \"console.log('OncoForge Python engine build ready')\"",
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "pyodide": "0.29.5"
+  }
+}
