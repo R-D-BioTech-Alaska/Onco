@@ -425,12 +425,15 @@ async function api(req,res,url,route) {
   if(method==="GET"&&r==="/auth/sso/start"){
     await limit(req,"sso_start",30,3600);
     await q("DELETE FROM of_oauth_states WHERE expires_at<UTC_TIMESTAMP(3)");
+    const mode=url.searchParams.get("mode")==="connect"?"connect":"login";
+    const returnTo=mode==="connect"?"/integrations/":safeReturn(url.searchParams.get("return_to")||"/workspace/");
     const state=randomBytes(32).toString("hex");
     const verifier=randomBytes(32).toString("base64url");
     const challenge=createHash("sha256").update(verifier).digest("base64url");
     const nonce=randomBytes(24).toString("base64url");
     const created=new Date(),expires=new Date(Date.now()+5*60*1000);
-    await q("INSERT INTO of_oauth_states(id,provider,state_hash,nonce,code_verifier,return_to,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?)",[id(),"publicsciencehub",sha(state),nonce,verifier,"/workspace/",created,expires]);
+    const contextJson=JSON.stringify({mode});
+    await q("INSERT INTO of_oauth_states(id,provider,state_hash,nonce,code_verifier,return_to,context_json,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?)",[id(),"publicsciencehub",sha(state),nonce,verifier,returnTo,contextJson,created,expires]);
     const authorize=new URL(PSH_AUTH_URL);
     authorize.searchParams.set("action","authorize");
     authorize.searchParams.set("client_id",PSH_CLIENT_ID);
@@ -438,15 +441,18 @@ async function api(req,res,url,route) {
     authorize.searchParams.set("state",state);
     authorize.searchParams.set("code_challenge",challenge);
     authorize.searchParams.set("code_challenge_method","S256");
-    return send(res,200,{authorization_url:authorize.toString()});
+    if(mode==="connect")authorize.searchParams.set("mcp","1");
+    return send(res,200,{authorization_url:authorize.toString(),mode});
   }
   if(method==="GET"&&r==="/auth/sso/callback"){
     const code=String(url.searchParams.get("code")||""),state=String(url.searchParams.get("state")||"");
     if(!/^[a-f0-9]{64}$/.test(code)||!/^[a-f0-9]{64}$/.test(state))throw new E(400,"Public Science Hub authorization response is invalid.","sso");
-    const states=await q("SELECT id,code_verifier,return_to FROM of_oauth_states WHERE provider=? AND state_hash=? AND expires_at>UTC_TIMESTAMP(3) LIMIT 1",["publicsciencehub",sha(state)]);
+    const states=await q("SELECT id,code_verifier,return_to,context_json FROM of_oauth_states WHERE provider=? AND state_hash=? AND expires_at>UTC_TIMESTAMP(3) LIMIT 1",["publicsciencehub",sha(state)]);
     const saved=states[0];
     if(!saved)throw new E(401,"Public Science Hub sign-in expired. Start again.","sso");
     await q("DELETE FROM of_oauth_states WHERE id=?",[saved.id]);
+    let stateContext={};try{stateContext=JSON.parse(saved.context_json||"{}");}catch{}
+    const mode=stateContext.mode==="connect"?"connect":"login";
     const response=await fetch(PSH_TOKEN_URL,{
       method:"POST",
       headers:{"Content-Type":"application/json","Accept":"application/json"},
@@ -457,33 +463,39 @@ async function api(req,res,url,route) {
     if(!response.ok||claims.iss!=="https://publicsciencehub.org"||claims.aud!==PSH_CLIENT_ID||!/^[a-f0-9]{32}$/.test(String(claims.sub||""))||!/^[a-z0-9][a-z0-9_-]{2,29}$/i.test(String(claims.handle||""))){
       throw new E(401,String(claims.error||"Public Science Hub could not verify this sign-in."),"sso");
     }
-    let linked=await q("SELECT u.id,u.status FROM of_identities i JOIN of_users u ON u.id=i.user_id WHERE i.provider=? AND i.subject=? LIMIT 1",["publicsciencehub",claims.sub]);
-    let userId=linked[0]?.id||null;
-    if(linked[0]&&linked[0].status!=="active")throw new E(403,"This OncoForge identity is disabled.","sso");
-    if(!userId){
-      const createdAt=new Date(),generatedPassword=randomBytes(48).toString("hex");
-      const passwordHash=await hashPassword(generatedPassword);
-      const syntheticEmail="psh-"+claims.sub+"@identity.invalid";
-      const connection=await (await db()).getConnection();
-      try{
-        await connection.beginTransaction();
-        const [existing]=await connection.execute("SELECT u.id,u.status FROM of_identities i JOIN of_users u ON u.id=i.user_id WHERE i.provider=? AND i.subject=? LIMIT 1",["publicsciencehub",claims.sub]);
-        if(existing.length){
-          userId=existing[0].id;
-          if(existing[0].status!=="active")throw new E(403,"This OncoForge identity is disabled.","sso");
-        }else{
-          userId=id();
-          await connection.execute("INSERT INTO of_users(id,email,display_name,password_hash,role,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",[userId,syntheticEmail,String(claims.handle).slice(0,80),passwordHash,"researcher","active",createdAt,createdAt]);
-          await connection.execute("INSERT INTO of_identities(id,user_id,provider,subject,email,created_at) VALUES(?,?,?,?,?,?)",[id(),userId,"publicsciencehub",claims.sub,null,createdAt]);
-          await connection.execute("INSERT INTO of_audit(actor_id,event,object_type,object_id,details_json,created_at) VALUES(?,?,?,?,?,?)",[userId,"account_linked","identity",claims.sub,JSON.stringify({provider:"publicsciencehub",handle:claims.handle}),createdAt]);
-        }
-        await connection.commit();
-      }catch(error){await connection.rollback();throw error;}finally{connection.release();}
-    }
+    if(mode==="connect"&&!claims.mcp)throw new E(502,"Public Science Hub did not return the approved project connection.","integration");
+    const currentSession=await session(req);
+    const connection=await (await db()).getConnection();
+    let userId=null;
+    try{
+      await connection.beginTransaction();
+      const [linkedRows]=await connection.execute("SELECT u.id,u.status FROM of_identities i JOIN of_users u ON u.id=i.user_id WHERE i.provider=? AND i.subject=? LIMIT 1 FOR UPDATE",["publicsciencehub",claims.sub]);
+      const linked=linkedRows[0];
+      if(linked&&linked.status!=="active")throw new E(403,"This OncoForge identity is disabled.","sso");
+      if(linked&&currentSession&&linked.id!==currentSession.user.id)throw new E(409,"This Public Science Hub identity is already linked to a different OncoForge account. Sign in to the account that owns it before connecting.","identity_conflict");
+      if(linked){
+        userId=linked.id;
+      }else if(currentSession){
+        userId=currentSession.user.id;
+        await connection.execute("INSERT INTO of_identities(id,user_id,provider,subject,email,created_at) VALUES(?,?,?,?,?,?)",[id(),userId,"publicsciencehub",claims.sub,null,new Date()]);
+        await connection.execute("INSERT INTO of_audit(actor_id,event,object_type,object_id,details_json,created_at) VALUES(?,?,?,?,?,?)",[userId,"account_linked","identity",claims.sub,JSON.stringify({provider:"publicsciencehub",handle:claims.handle,linked_to_existing_account:true}),new Date()]);
+      }else{
+        userId=id();
+        const createdAt=new Date(),generatedPassword=randomBytes(48).toString("hex");
+        const passwordHash=await hashPassword(generatedPassword);
+        const syntheticEmail="psh-"+claims.sub+"@identity.invalid";
+        await connection.execute("INSERT INTO of_users(id,email,display_name,password_hash,role,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",[userId,syntheticEmail,String(claims.handle).slice(0,80),passwordHash,"researcher","active",createdAt,createdAt]);
+        await connection.execute("INSERT INTO of_identities(id,user_id,provider,subject,email,created_at) VALUES(?,?,?,?,?,?)",[id(),userId,"publicsciencehub",claims.sub,null,createdAt]);
+        await connection.execute("INSERT INTO of_audit(actor_id,event,object_type,object_id,details_json,created_at) VALUES(?,?,?,?,?,?)",[userId,"account_linked","identity",claims.sub,JSON.stringify({provider:"publicsciencehub",handle:claims.handle}),createdAt]);
+      }
+      await connection.commit();
+    }catch(error){await connection.rollback();throw error;}finally{connection.release();}
     await q("UPDATE of_users SET display_name=?,last_login_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3) WHERE id=?",[String(claims.handle).slice(0,80),userId]);
-    await audit(userId,"account_login","user",userId,{provider:"publicsciencehub",subject:claims.sub});
-    await createSession(userId,res);
-    return send(res,200,{ok:true,redirectTo:safeReturn(saved.return_to),provider:"publicsciencehub",user:{id:userId,display_name:claims.handle}});
+    await audit(userId,"account_login","user",userId,{provider:"publicsciencehub",subject:claims.sub,mode});
+    let integration=null;
+    if(mode==="connect")integration=await storePshIntegration(userId,claims.mcp);
+    if(!currentSession)await createSession(userId,res);
+    return send(res,200,{ok:true,redirectTo:safeReturn(saved.return_to),provider:"publicsciencehub",user:{id:userId,display_name:claims.handle},integration});
   }
   if(method==="GET"&&r==="/auth/session"){const s=await session(req);return send(res,200,{user:s?.user||null,csrfToken:s?.csrf||null});}
   if(method==="POST"&&(r==="/auth/signup"||r==="/auth/login")){
