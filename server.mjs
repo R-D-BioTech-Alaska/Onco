@@ -196,6 +196,43 @@ async function storePshIntegration(ownerId,mcp) {
   };
 }
 
+function integrationView(row) {
+  let scopes=[],tools=[];
+  try{scopes=JSON.parse(row.scopes_json||"[]");}catch{}
+  try{tools=JSON.parse(row.tools_json||"[]");}catch{}
+  const expiry=row.expires_at?sqlTime(row.expires_at):null;
+  const expired=!!row.expires_at&&(!Number.isFinite(expiry)||expiry<=Date.now());
+  return {
+    id:row.id,
+    provider:row.provider,
+    projectId:row.external_project_id,
+    projectTitle:row.external_project_title,
+    label:row.label,
+    scopes:Array.isArray(scopes)?scopes:[],
+    tools:Array.isArray(tools)?tools:[],
+    createdAt:row.created_at,
+    updatedAt:row.updated_at,
+    expiresAt:row.expires_at,
+    lastUsedAt:row.last_used_at,
+    status:expired?"expired":row.status,
+    expired
+  };
+}
+async function integrationFor(ownerId,integrationId) {
+  if(!/^[a-f0-9]{32}$/.test(String(integrationId||"")))throw new E(404,"Connected project not found.","not_found");
+  const rows=await q("SELECT id,owner_id,provider,external_project_id,external_project_title,label,encrypted_token,scopes_json,tools_json,status,created_at,updated_at,expires_at,last_used_at FROM of_integrations WHERE id=? AND owner_id=? AND provider='publicsciencehub' LIMIT 1",[integrationId,ownerId]);
+  const row=rows[0];
+  if(!row||!["active","expired"].includes(row.status))throw new E(404,"Connected project not found.","not_found");
+  const expiry=row.expires_at?sqlTime(row.expires_at):null;
+  if(row.status==="expired"||(row.expires_at&&(!Number.isFinite(expiry)||expiry<=Date.now()))) {
+    await q("UPDATE of_integrations SET status='expired',encrypted_token='',updated_at=UTC_TIMESTAMP(3) WHERE id=? AND owner_id=?",[row.id,ownerId]);
+    throw new E(410,"This Public Science Hub connection has expired. Reconnect the project.","integration_expired");
+  }
+  let scopes=[],tools=[];
+  try{scopes=JSON.parse(row.scopes_json||"[]");tools=JSON.parse(row.tools_json||"[]");}catch{}
+  if(!Array.isArray(scopes)||!scopes.includes("read")||!Array.isArray(tools))throw new E(503,"The saved Public Science Hub connection metadata is invalid.","integration");
+  return {row,scopes,tools,token:decryptIntegrationToken(row.encrypted_token)};
+}
 async function limit(req,scope,max,seconds) {
   const secret = process.env.SESSION_SECRET || API_KEY;
   const ip = String(req.headers["x-forwarded-for"]||req.socket.remoteAddress||"unknown").split(",")[0].trim();
@@ -518,6 +555,40 @@ async function api(req,res,url,route) {
   }
   if(method==="POST"&&r==="/auth/logout"){const s=await session(req);if(s){await q("DELETE FROM of_sessions WHERE id=?",[s.id]);await audit(s.user.id,"account_logout","user",s.user.id);}clearCookie(res);return send(res,200,{ok:true,redirectTo:"/login/"});}
   const s=await session(req);if(!s)throw new E(401,"Sign in to open your private OncoForge workspace.","auth");const user=s.user;
+  if(method==="GET"&&r==="/integrations"){
+    const rows=await q("SELECT id,provider,external_project_id,external_project_title,label,scopes_json,tools_json,status,created_at,updated_at,expires_at,last_used_at FROM of_integrations WHERE owner_id=? AND provider='publicsciencehub' AND status IN ('active','expired') ORDER BY updated_at DESC LIMIT 50",[user.id]);
+    return send(res,200,{integrations:rows.map(integrationView)});
+  }
+  const toolCall=r.match(/^\\/integrations\\/([a-f0-9]{32})\\/tools\\/call$/);
+  if(method==="POST"&&toolCall){
+    await limit(req,"integration_tool_call",180,3600);
+    const b=await body(req,1048576),name=String(b.name||""),args=b.arguments===undefined?{}:b.arguments;
+    if(!/^psh_[a-z0-9_]{2,80}$/.test(name)||!args||typeof args!=="object"||Array.isArray(args))throw new E(422,"A valid Public Science Hub tool name and arguments object are required.","invalid");
+    const integration=await integrationFor(user.id,toolCall[1]);
+    const tool=integration.tools.find(item=>item&&item.name===name);
+    if(!tool)throw new E(403,"This tool is not available to the connected project.","integration_scope");
+    if(tool.annotations?.destructiveHint===true)throw new E(403,"Destructive tools are not available through this integration.","integration_scope");
+    if(["psh_create_record","psh_revise_record","psh_link_evidence"].includes(name)&&!integration.scopes.includes("write"))throw new E(403,"This connection was not granted write permission.","integration_scope");
+    if(name==="psh_propose_publication"&&!integration.scopes.includes("publication_propose"))throw new E(403,"This connection was not granted publication-proposal permission.","integration_scope");
+    const result=await pshMcpRequest(integration.token,"tools/call",{name,arguments:args});
+    if(result.isError){
+      const message=String(result.content?.find(x=>x.type==="text")?.text||"Public Science Hub could not complete this tool call.");
+      await audit(user.id,"integration_tool_failed","integration",integration.row.id,{project_id:integration.row.external_project_id,tool:name});
+      return send(res,422,{ok:false,error:message,result:{name,content:result.content||[]}});
+    }
+    await q("UPDATE of_integrations SET last_used_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3) WHERE id=? AND owner_id=?",[integration.row.id,user.id]);
+    await audit(user.id,"integration_tool_called","integration",integration.row.id,{project_id:integration.row.external_project_id,tool:name});
+    return send(res,200,{ok:true,result:{name,structuredContent:result.structuredContent??null,content:result.content||[]}});
+  }
+  const disconnect=r.match(/^\\/integrations\\/([a-f0-9]{32})$/);
+  if(method==="DELETE"&&disconnect){
+    await limit(req,"integration_disconnect",30,3600);
+    const rows=await q("SELECT id,external_project_id FROM of_integrations WHERE id=? AND owner_id=? AND provider='publicsciencehub' AND status IN ('active','expired') LIMIT 1",[disconnect[1],user.id]);
+    if(!rows[0])throw new E(404,"Connected project not found.","not_found");
+    await q("UPDATE of_integrations SET status='disconnected',encrypted_token='',updated_at=UTC_TIMESTAMP(3) WHERE id=? AND owner_id=?",[rows[0].id,user.id]);
+    await audit(user.id,"integration_disconnected","integration",rows[0].id,{project_id:rows[0].external_project_id,local_only:true});
+    return send(res,200,{ok:true,tokenRevocation:"local_only",message:"OncoForge has removed its stored access. Revoke the token in Public Science Hub to invalidate it immediately; otherwise it remains valid until expiry."});
+  }
   if(method==="GET"&&r==="/portal/initial-data")return send(res,200,await dashboard(user,url.searchParams.get("project_id")));
   if(method==="GET"&&r==="/portal/projects"){const rows=await q("SELECT id,name,description,profile_id,created_at,updated_at FROM of_projects WHERE owner_id=? ORDER BY updated_at DESC LIMIT 100",[user.id]);return send(res,200,{projects:rows.map(projectView)});}
   if(method==="POST"&&r==="/portal/projects"){
