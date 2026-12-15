@@ -54,6 +54,7 @@ const IDLE_MS = 30 * 60 * 1000;
 const ABSOLUTE_MS = 12 * 60 * 60 * 1000;
 const scrypt = promisify(scryptCallback);
 let pool = null, schemaTask = null, pyTask = null, pyQueue = Promise.resolve();
+let qsaReceiptTest = "not_run";
 
 class E extends Error {
   constructor(status, message, code = "error") { super(message); this.status = status; this.code = code; }
@@ -244,6 +245,31 @@ async function initPython() {
       py.globals.set("onco_qsa_native",runNativeQsa);
       console.log("OncoForge QSA native bridge:",qsaAvailable?"available":"not installed; classical fallback active");
       await py.runPythonAsync(PY_BOOT);
+      if(qsaAvailable){
+        try{
+          const result=await py.runPythonAsync([
+            "from oncoforge.core.onco_qsa import run_logic_gate_qsa",
+            "_onco_qsa_test = run_logic_gate_qsa(",
+            "    problem_id='hostinger-qsa-self-test',",
+            "    problem_hash='hostinger-qsa-self-test-v1',",
+            "    candidate_ids=['candidate-0','candidate-1','candidate-2','candidate-3'],",
+            "    marked_candidate_ids=['candidate-0'],",
+            "    classical_elapsed_ms=0.0,",
+            "    max_logical_states=16,",
+            "    execute=True,",
+            ")",
+            "_onco_qsa_test.get('status','missing')"
+          ].join("\n"));
+          qsaReceiptTest=String(result);
+          if(qsaReceiptTest==="executed_exact")console.log("OncoForge QSA receipt self-test:",qsaReceiptTest);
+          else console.error("OncoForge QSA receipt self-test returned:",qsaReceiptTest);
+        }catch(error){
+          qsaReceiptTest="failed";
+          console.error("OncoForge QSA receipt self-test failed:",error?.stack||String(error));
+        }
+      }else{
+        qsaReceiptTest="native_unavailable";
+      }
       return py;
     })().catch(e=>{pyTask=null;console.error("Pyodide initialization failed:",e);throw e;});
   }
@@ -309,7 +335,7 @@ async function api(req,res,url,route) {
         console.error("OncoForge QSA native self-test failed:",error?.stack||String(error));
       }
     }
-    return send(res,200,{ok:true,service:"oncoforge-api",api_version:"0.7.0",database:"ready",engine_status:e.status<400?"online":"offline",qsa_native_available:qsaNativeAvailable,qsa_native_test:qsaNativeTest,engine:e.data});
+    return send(res,200,{ok:true,service:"oncoforge-api",api_version:"0.7.0",database:"ready",engine_status:e.status<400?"online":"offline",qsa_native_available:qsaNativeAvailable,qsa_native_test:qsaNativeTest,qsa_receipt_test:qsaReceiptTest,engine:e.data});
   }
   if(method==="GET"&&r==="/profiles"){const e=enginePayload(await engine("GET","/profiles"));return send(res,e.status,e.data);}
   if(method==="GET"&&r==="/auth/sso/start"){
