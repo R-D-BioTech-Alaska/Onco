@@ -268,7 +268,14 @@ async function api(req,res,url,route) {
     let qsaNativeAvailable=false,qsaNativeTest="not_available";
     try{await fs.access(QSA_BINARY);qsaNativeAvailable=true;}catch{}
     if(qsaNativeAvailable){
-      try{qsaNativeTest=Math.abs(runNativeQsa(2,1,3,1)-1)<=1e-12?"pass":"fail";}catch{qsaNativeTest="fail";}
+      try{
+        const nativeProbability=runNativeQsa(2,1,3,1);
+        qsaNativeTest=Math.abs(nativeProbability-1)<=1e-12?"pass":"fail";
+        if(qsaNativeTest!=="pass")console.error("OncoForge QSA native self-test returned unexpected probability:",nativeProbability);
+      }catch(error){
+        qsaNativeTest="fail";
+        console.error("OncoForge QSA native self-test failed:",error?.stack||String(error));
+      }
     }
     return send(res,200,{ok:true,service:"oncoforge-api",api_version:"0.7.0",database:"ready",engine_status:e.status<400?"online":"offline",qsa_native_available:qsaNativeAvailable,qsa_native_test:qsaNativeTest,engine:e.data});
   }
