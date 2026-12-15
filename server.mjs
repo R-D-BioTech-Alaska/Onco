@@ -559,7 +559,7 @@ async function api(req,res,url,route) {
     const rows=await q("SELECT id,provider,external_project_id,external_project_title,label,scopes_json,tools_json,status,created_at,updated_at,expires_at,last_used_at FROM of_integrations WHERE owner_id=? AND provider='publicsciencehub' AND status IN ('active','expired') ORDER BY updated_at DESC LIMIT 50",[user.id]);
     return send(res,200,{integrations:rows.map(integrationView)});
   }
-  const toolCall=r.match(/^\\/integrations\\/([a-f0-9]{32})\\/tools\\/call$/);
+  const toolCall=r.match(/^\/integrations\/([a-f0-9]{32})\/tools\/call$/);
   if(method==="POST"&&toolCall){
     await limit(req,"integration_tool_call",180,3600);
     const b=await body(req,1048576),name=String(b.name||""),args=b.arguments===undefined?{}:b.arguments;
@@ -580,7 +580,7 @@ async function api(req,res,url,route) {
     await audit(user.id,"integration_tool_called","integration",integration.row.id,{project_id:integration.row.external_project_id,tool:name});
     return send(res,200,{ok:true,result:{name,structuredContent:result.structuredContent??null,content:result.content||[]}});
   }
-  const disconnect=r.match(/^\\/integrations\\/([a-f0-9]{32})$/);
+  const disconnect=r.match(/^\/integrations\/([a-f0-9]{32})$/);
   if(method==="DELETE"&&disconnect){
     await limit(req,"integration_disconnect",30,3600);
     const rows=await q("SELECT id,external_project_id FROM of_integrations WHERE id=? AND owner_id=? AND provider='publicsciencehub' AND status IN ('active','expired') LIMIT 1",[disconnect[1],user.id]);
