@@ -144,7 +144,7 @@ async function initPython() {
   if(!pyTask){
     pyTask=(async()=>{
       if(API_KEY.length<32)throw new E(503,"OncoForge engine key is not configured.","service");
-      const py=await loadPyodide();py.FS.mkdirTree("/app");
+      const py=await loadPyodide({stdin:()=>null,stdout:message=>console.log('Pyodide:',message),stderr:message=>console.error('Pyodide:',message)});py.FS.mkdirTree("/app");
       async function copyTree(src,dst){
         const entries=await fs.readdir(src,{withFileTypes:true});
         for(const e of entries){
