@@ -40,8 +40,16 @@ jobs:
             elif [ -x /opt/rh/gcc-toolset-11/root/usr/bin/g++ ]; then
               export PATH=/opt/rh/gcc-toolset-11/root/usr/bin:$PATH
             else
-              dnf install -y gcc-toolset-12 gcc-toolset-12-gcc-c++
-              export PATH=/opt/rh/gcc-toolset-12/root/usr/bin:$PATH
+              if command -v dnf >/dev/null 2>&1; then
+                dnf install -y gcc-toolset-12 gcc-toolset-12-gcc-c++ || dnf install -y gcc-toolset-11 gcc-toolset-11-gcc-c++
+              else
+                yum install -y gcc-toolset-12 gcc-toolset-12-gcc-c++ || yum install -y gcc-toolset-11 gcc-toolset-11-gcc-c++
+              fi
+              if [ -x /opt/rh/gcc-toolset-12/root/usr/bin/g++ ]; then
+                export PATH=/opt/rh/gcc-toolset-12/root/usr/bin:$PATH
+              else
+                export PATH=/opt/rh/gcc-toolset-11/root/usr/bin:$PATH
+              fi
             fi
             g++ --version
             cmake --version
