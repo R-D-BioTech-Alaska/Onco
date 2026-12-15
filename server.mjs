@@ -2,179 +2,302 @@ import http from "node:http";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { timingSafeEqual } from "node:crypto";
+import { randomBytes, createHash, createHmac, timingSafeEqual, scrypt as scryptCallback } from "node:crypto";
+import { promisify } from "node:util";
+import mysql from "mysql2/promise";
 import { loadPyodide } from "pyodide";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
-const API_PREFIX = "/lab/oncoforge/api";
+const PREFIX = "/lab/oncoforge/api";
 const API_KEY = process.env.ONCOFORGE_API_KEY || "";
-const ALLOWED_ORIGIN = process.env.ONCOFORGE_ALLOWED_ORIGIN || "https://onco.rdbiotech.org";
-let pyodidePromise = null;
-let pyodideQueue = Promise.resolve();
+const ORIGIN = process.env.ONCOFORGE_ALLOWED_ORIGIN || "https://onco.rdbiotech.org";
+const COOKIE = "oncoforge_session";
+const IDLE_MS = 30 * 60 * 1000;
+const ABSOLUTE_MS = 12 * 60 * 60 * 1000;
+const scrypt = promisify(scryptCallback);
+let pool = null, schemaTask = null, pyTask = null, pyQueue = Promise.resolve();
 
-function authorized(req) {
-  const header = String(req.headers.authorization || "");
-  if (!header.startsWith("Bearer ") || API_KEY.length < 32) return false;
-  const token = Buffer.from(header.slice(7));
-  const expected = Buffer.from(API_KEY);
-  return token.length === expected.length && timingSafeEqual(token, expected);
+class E extends Error {
+  constructor(status, message, code = "error") { super(message); this.status = status; this.code = code; }
 }
+const id = () => randomBytes(16).toString("hex");
+const sha = value => createHash("sha256").update(String(value)).digest("hex");
+const safeReturn = value => {
+  const s = String(value || "").trim();
+  return s.startsWith("/") && !s.startsWith("//") && !s.includes("\r") && !s.includes("\n") ? s : "/workspace/";
+};
+const sqlTime = value => new Date(String(value).replace(" ", "T") + (String(value).endsWith("Z") ? "" : "Z")).getTime();
 
-async function readBody(req, max = 3 * 1024 * 1024) {
-  const chunks = [];
-  let length = 0;
-  for await (const chunk of req) {
-    length += chunk.length;
-    if (length > max) throw Object.assign(new Error("Request body is too large."), { status: 413 });
-    chunks.push(chunk);
+function dbPool() {
+  if (pool) return pool;
+  const {DB_HOST,DB_PORT,DB_NAME,DB_USER,DB_PASSWORD} = process.env;
+  if (!DB_HOST || !DB_NAME || !DB_USER || !DB_PASSWORD) throw new E(503,"OncoForge database environment is incomplete.","database");
+  pool = mysql.createPool({host:DB_HOST,port:Number(DB_PORT||3306),database:DB_NAME,user:DB_USER,password:DB_PASSWORD,waitForConnections:true,connectionLimit:8,queueLimit:50,connectTimeout:10000,charset:"utf8mb4",dateStrings:true,timezone:"Z"});
+  return pool;
+}
+async function db() {
+  if (!schemaTask) {
+    schemaTask = (async () => {
+      const p = dbPool();
+      const ddl = [
+        "CREATE TABLE IF NOT EXISTS of_users(id CHAR(32) PRIMARY KEY,email VARCHAR(254) NOT NULL,display_name VARCHAR(80) NOT NULL,password_hash VARCHAR(255) NOT NULL,role VARCHAR(24) NOT NULL DEFAULT 'researcher',status VARCHAR(24) NOT NULL DEFAULT 'active',created_at DATETIME(3) NOT NULL,updated_at DATETIME(3) NOT NULL,last_login_at DATETIME(3) NULL,UNIQUE KEY uq_of_email(email)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS of_identities(id CHAR(32) PRIMARY KEY,user_id CHAR(32) NOT NULL,provider VARCHAR(32) NOT NULL,subject VARCHAR(255) NOT NULL,email VARCHAR(254) NULL,created_at DATETIME(3) NOT NULL,UNIQUE KEY uq_of_identity(provider,subject),KEY ix_of_identity_user(user_id),CONSTRAINT fk_of_identity_user FOREIGN KEY(user_id) REFERENCES of_users(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS of_sessions(id CHAR(32) PRIMARY KEY,user_id CHAR(32) NOT NULL,token_hash CHAR(64) NOT NULL,csrf_token CHAR(64) NOT NULL,created_at DATETIME(3) NOT NULL,last_seen_at DATETIME(3) NOT NULL,expires_at DATETIME(3) NOT NULL,UNIQUE KEY uq_of_session_token(token_hash),KEY ix_of_session_user(user_id),KEY ix_of_session_expiry(expires_at),CONSTRAINT fk_of_session_user FOREIGN KEY(user_id) REFERENCES of_users(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS of_projects(id CHAR(32) PRIMARY KEY,owner_id CHAR(32) NOT NULL,name VARCHAR(140) NOT NULL,description TEXT NULL,profile_id VARCHAR(100) NOT NULL,created_at DATETIME(3) NOT NULL,updated_at DATETIME(3) NOT NULL,KEY ix_of_project_owner(owner_id,updated_at),CONSTRAINT fk_of_project_owner FOREIGN KEY(owner_id) REFERENCES of_users(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS of_missions(id CHAR(32) PRIMARY KEY,project_id CHAR(32) NOT NULL,owner_id CHAR(32) NOT NULL,engine_mission_id VARCHAR(100) NULL,status VARCHAR(24) NOT NULL,title VARCHAR(180) NOT NULL,input_json LONGTEXT NOT NULL,report_json LONGTEXT NULL,error_text TEXT NULL,created_at DATETIME(3) NOT NULL,updated_at DATETIME(3) NOT NULL,KEY ix_of_mission_project(project_id,created_at),CONSTRAINT fk_of_mission_project FOREIGN KEY(project_id) REFERENCES of_projects(id) ON DELETE CASCADE,CONSTRAINT fk_of_mission_owner FOREIGN KEY(owner_id) REFERENCES of_users(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS of_runs(id CHAR(32) PRIMARY KEY,project_id CHAR(32) NOT NULL,owner_id CHAR(32) NOT NULL,engine_run_id VARCHAR(100) NULL,status VARCHAR(24) NOT NULL,evidence_file_name VARCHAR(255) NOT NULL DEFAULT 'evidence.json',origin VARCHAR(40) NOT NULL DEFAULT 'user-provided',input_json LONGTEXT NOT NULL,report_json LONGTEXT NULL,error_text TEXT NULL,created_at DATETIME(3) NOT NULL,updated_at DATETIME(3) NOT NULL,KEY ix_of_run_project(project_id,created_at),CONSTRAINT fk_of_run_project FOREIGN KEY(project_id) REFERENCES of_projects(id) ON DELETE CASCADE,CONSTRAINT fk_of_run_owner FOREIGN KEY(owner_id) REFERENCES of_users(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS of_audit(id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,actor_id CHAR(32) NULL,event VARCHAR(80) NOT NULL,object_type VARCHAR(40) NOT NULL,object_id VARCHAR(80) NOT NULL,details_json LONGTEXT NULL,created_at DATETIME(3) NOT NULL,KEY ix_of_audit_actor(actor_id,created_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS of_rate_limits(bucket CHAR(64) NOT NULL,window_start BIGINT NOT NULL,hits INT UNSIGNED NOT NULL,PRIMARY KEY(bucket,window_start)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS of_oauth_states(id CHAR(32) PRIMARY KEY,provider VARCHAR(32) NOT NULL,state_hash CHAR(64) NOT NULL,nonce VARCHAR(128) NOT NULL,code_verifier VARCHAR(128) NOT NULL,return_to VARCHAR(512) NOT NULL,created_at DATETIME(3) NOT NULL,expires_at DATETIME(3) NOT NULL,UNIQUE KEY uq_of_oauth_state(state_hash)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+      ];
+      for (const sql of ddl) await p.query(sql);
+      await p.query("DELETE FROM of_sessions WHERE expires_at < UTC_TIMESTAMP(3)");
+    })().catch(e => { schemaTask = null; throw e; });
   }
-  return Buffer.concat(chunks);
+  await schemaTask;
+  return dbPool();
 }
-
+async function q(sql, values = []) { const [rows] = await (await db()).execute(sql, values); return rows; }
+async function audit(uid,event,type,object,details={}) {
+  await q("INSERT INTO of_audit(actor_id,event,object_type,object_id,details_json,created_at) VALUES(?,?,?,?,?,UTC_TIMESTAMP(3))",[uid||null,event,type,object,JSON.stringify(details)]);
+}
+async function limit(req,scope,max,seconds) {
+  const secret = process.env.SESSION_SECRET || API_KEY;
+  const ip = String(req.headers["x-forwarded-for"]||req.socket.remoteAddress||"unknown").split(",")[0].trim();
+  const bucket = createHmac("sha256",secret).update(scope+"|"+ip).digest("hex");
+  const start = Math.floor(Date.now()/1000/seconds)*seconds;
+  await q("INSERT INTO of_rate_limits(bucket,window_start,hits) VALUES(?,?,1) ON DUPLICATE KEY UPDATE hits=hits+1",[bucket,start]);
+  const rows = await q("SELECT hits FROM of_rate_limits WHERE bucket=? AND window_start=?",[bucket,start]);
+  if (Number(rows[0]?.hits||0)>max) throw new E(429,"Too many attempts. Try again later.","blocked");
+}
+function cookies(header) {
+  const out={};
+  for(const part of String(header||"").split(";")){const i=part.indexOf("=");if(i>0)out[part.slice(0,i).trim()]=decodeURIComponent(part.slice(i+1).trim());}
+  return out;
+}
+function setCookie(res,token) { res.setHeader("Set-Cookie",COOKIE+"="+token+"; Domain=.rdbiotech.org; Path=/; Max-Age=43200; Secure; HttpOnly; SameSite=Lax"); }
+function clearCookie(res) { res.setHeader("Set-Cookie",COOKIE+"=; Domain=.rdbiotech.org; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax"); }
+async function createSession(uid,res) {
+  const token=randomBytes(32).toString("hex"),csrf=randomBytes(32).toString("hex"),now=new Date(),expires=new Date(Date.now()+ABSOLUTE_MS);
+  await q("INSERT INTO of_sessions(id,user_id,token_hash,csrf_token,created_at,last_seen_at,expires_at) VALUES(?,?,?,?,?,?,?)",[id(),uid,sha(token),csrf,now,now,expires]);
+  setCookie(res,token);
+  return csrf;
+}
+async function session(req) {
+  const token=cookies(req.headers.cookie)[COOKIE];
+  if(!token||!/^[a-f0-9]{64}$/.test(token))return null;
+  const rows=await q("SELECT s.id sid,s.user_id,s.csrf_token,s.created_at,s.last_seen_at,s.expires_at,u.email,u.display_name,u.role,u.status,u.created_at user_created_at FROM of_sessions s JOIN of_users u ON u.id=s.user_id WHERE s.token_hash=? LIMIT 1",[sha(token)]);
+  const row=rows[0];if(!row||row.status!=="active")return null;
+  const now=Date.now(),created=sqlTime(row.created_at),seen=sqlTime(row.last_seen_at),expires=sqlTime(row.expires_at);
+  if(expires<=now||now-created>ABSOLUTE_MS||now-seen>IDLE_MS){await q("DELETE FROM of_sessions WHERE id=?",[row.sid]);return null;}
+  if(now-seen>300000)await q("UPDATE of_sessions SET last_seen_at=UTC_TIMESTAMP(3) WHERE id=?",[row.sid]);
+  return {id:row.sid,csrf:row.csrf_token,user:{id:row.user_id,email:row.email,display_name:row.display_name,role:row.role,created_at:row.user_created_at}};
+}
+function authKey(req) {
+  const h=String(req.headers.authorization||"");
+  if(!h.startsWith("Bearer ")||API_KEY.length<32)return false;
+  const a=Buffer.from(h.slice(7)),b=Buffer.from(API_KEY);
+  return a.length===b.length&&timingSafeEqual(a,b);
+}
+async function body(req,max=3145728) {
+  const chunks=[];let n=0;
+  for await(const c of req){n+=c.length;if(n>max)throw new E(413,"Request body is too large.","invalid");chunks.push(c);}
+  const raw=Buffer.concat(chunks).toString("utf8");if(!raw)return {};
+  const type=String(req.headers["content-type"]||"").split(";")[0].trim().toLowerCase();
+  if(type==="application/json"){try{const v=JSON.parse(raw);if(!v||typeof v!=="object"||Array.isArray(v))throw 0;return v;}catch{throw new E(400,"Request JSON is invalid.","invalid");}}
+  if(type==="application/x-www-form-urlencoded")return Object.fromEntries(new URLSearchParams(raw));
+  throw new E(415,"Unsupported request content type.","invalid");
+}
+function send(res,status,data,headers={}) {
+  const b=Buffer.from(JSON.stringify(data));
+  res.writeHead(status,{"Content-Type":"application/json; charset=utf-8","Content-Length":b.length,"Cache-Control":"no-store, private, max-age=0","X-Content-Type-Options":"nosniff","Referrer-Policy":"strict-origin-when-cross-origin",...headers});
+  res.end(b);
+}
 const PY_BOOT = [
   "import os, sys, io, json, types",
   "sys.path.insert(0, '/app')",
-  "wsgi_package = types.ModuleType('wsgiref')",
-  "wsgi_package.__path__ = []",
-  "wsgi_server = types.ModuleType('wsgiref.simple_server')",
-  "wsgi_server.make_server = lambda *args, **kwargs: None",
-  "sys.modules['wsgiref'] = wsgi_package",
-  "sys.modules['wsgiref.simple_server'] = wsgi_server",
-  "os.environ['ONCOFORGE_API_KEY'] = str(onco_api_key)",
-  "os.environ['ONCOFORGE_OUTPUT_DIR'] = str(onco_output_dir)",
-  "os.environ['ONCOFORGE_ALLOWED_ORIGINS'] = str(onco_allowed_origins)",
+  "wp = types.ModuleType('wsgiref')",
+  "wp.__path__ = []",
+  "ws = types.ModuleType('wsgiref.simple_server')",
+  "ws.make_server = lambda *args, **kwargs: None",
+  "sys.modules['wsgiref'] = wp",
+  "sys.modules['wsgiref.simple_server'] = ws",
+  "os.environ['ONCOFORGE_API_KEY'] = str(onco_key)",
+  "os.environ['ONCOFORGE_OUTPUT_DIR'] = str(onco_output)",
+  "os.environ['ONCOFORGE_ALLOWED_ORIGINS'] = str(onco_origin)",
   "os.makedirs(os.environ['ONCOFORGE_OUTPUT_DIR'], exist_ok=True)",
   "from oncoforge.web_api import PortalAPI, PortalAPIConfig",
-  "_onco_app = PortalAPI(PortalAPIConfig.from_env())",
-  "def _onco_wsgi(request_json):",
-  "    req = json.loads(request_json)",
-  "    raw = str(req.get('body', '')).encode('utf-8')",
-  "    env = {",
-  "        'REQUEST_METHOD': str(req.get('method', 'GET')),",
-  "        'PATH_INFO': str(req.get('path', '/')),",
-  "        'QUERY_STRING': str(req.get('query', '')),",
-  "        'CONTENT_TYPE': str(req.get('content_type', 'application/json')),",
-  "        'CONTENT_LENGTH': str(len(raw)),",
-  "        'HTTP_AUTHORIZATION': str(req.get('authorization', '')),",
-  "        'HTTP_ORIGIN': str(req.get('origin', '')),",
-  "        'HTTP_HOST': 'engine.onco.rdbiotech.org',",
-  "        'SERVER_NAME': 'engine.onco.rdbiotech.org',",
-  "        'SERVER_PORT': '443',",
-  "        'wsgi.version': (1, 0),",
-  "        'wsgi.url_scheme': 'https',",
-  "        'wsgi.input': io.BytesIO(raw),",
-  "        'wsgi.errors': io.StringIO(),",
-  "        'wsgi.multithread': False,",
-  "        'wsgi.multiprocess': False,",
-  "        'wsgi.run_once': False,",
-  "    }",
+  "_onco = PortalAPI(PortalAPIConfig.from_env())",
+  "def _onco_call(request_json):",
+  "    r = json.loads(request_json)",
+  "    raw = str(r.get('body','')).encode('utf-8')",
+  "    env = {'REQUEST_METHOD':str(r.get('method','GET')),'PATH_INFO':str(r.get('path','/')),'QUERY_STRING':str(r.get('query','')),'CONTENT_TYPE':'application/json','CONTENT_LENGTH':str(len(raw)),'HTTP_AUTHORIZATION':'Bearer '+os.environ['ONCOFORGE_API_KEY'],'HTTP_ORIGIN':str(r.get('origin','')),'HTTP_HOST':'onco-engine.rdbiotech.org','SERVER_NAME':'onco-engine.rdbiotech.org','SERVER_PORT':'443','wsgi.version':(1,0),'wsgi.url_scheme':'https','wsgi.input':io.BytesIO(raw),'wsgi.errors':io.StringIO(),'wsgi.multithread':False,'wsgi.multiprocess':False,'wsgi.run_once':False}",
   "    captured = {}",
   "    def start_response(status, headers, exc_info=None):",
   "        captured['status'] = status",
   "        captured['headers'] = headers",
-  "    result = b''.join(_onco_app(env, start_response))",
-  "    status = int(str(captured.get('status', '500')).split(' ', 1)[0])",
-  "    return json.dumps({'status': status, 'headers': captured.get('headers', []), 'body': result.decode('utf-8')})"
+  "    raw_response = b''.join(_onco(env, start_response))",
+  "    return json.dumps({'status':int(str(captured.get('status','500')).split(' ',1)[0]),'body':raw_response.decode('utf-8')})"
 ].join("\n");
-
-async function initializePython() {
-  if (!pyodidePromise) {
-    pyodidePromise = (async () => {
-      if (API_KEY.length < 32) throw new Error("ONCOFORGE_API_KEY is not configured.");
-      const py = await loadPyodide();
-      py.FS.mkdirTree("/app");
-      async function copyTree(source, destination) {
-        const entries = await fs.readdir(source, { withFileTypes: true });
-        for (const entry of entries) {
-          if (entry.name === "__pycache__" || entry.name.endsWith(".pyc")) continue;
-          const from = path.join(source, entry.name);
-          const to = destination + "/" + entry.name;
-          if (entry.isDirectory()) {
-            py.FS.mkdirTree(to);
-            await copyTree(from, to);
-          } else if (entry.isFile()) {
-            py.FS.mkdirTree(path.posix.dirname(to));
-            py.FS.writeFile(to, new Uint8Array(await fs.readFile(from)));
-          }
+async function initPython() {
+  if(!pyTask){
+    pyTask=(async()=>{
+      if(API_KEY.length<32)throw new E(503,"OncoForge engine key is not configured.","service");
+      const py=await loadPyodide();py.FS.mkdirTree("/app");
+      async function copyTree(src,dst){
+        const entries=await fs.readdir(src,{withFileTypes:true});
+        for(const e of entries){
+          if(e.name==="__pycache__"||e.name.endsWith(".pyc"))continue;
+          const a=path.join(src,e.name),b=dst+"/"+e.name;
+          if(e.isDirectory()){py.FS.mkdirTree(b);await copyTree(a,b);}
+          else if(e.isFile()){py.FS.mkdirTree(path.posix.dirname(b));py.FS.writeFile(b,new Uint8Array(await fs.readFile(a)));}
         }
       }
-      await copyTree(path.join(ROOT, "oncoforge"), "/app/oncoforge");
-      py.globals.set("onco_api_key", API_KEY);
-      py.globals.set("onco_output_dir", process.env.ONCOFORGE_OUTPUT_DIR || "/tmp/oncoforge-engine");
-      py.globals.set("onco_allowed_origins", ALLOWED_ORIGIN);
+      await copyTree(path.join(ROOT,"oncoforge"),"/app/oncoforge");
+      py.globals.set("onco_key",API_KEY);
+      py.globals.set("onco_output",process.env.ONCOFORGE_OUTPUT_DIR||"/tmp/oncoforge-output");
+      py.globals.set("onco_origin",ORIGIN);
       await py.runPythonAsync(PY_BOOT);
       return py;
-    })().catch((error) => {
-      pyodidePromise = null;
-      console.error("OncoForge Python runtime failed to initialize:", error);
-      throw error;
-    });
+    })().catch(e=>{pyTask=null;console.error("Pyodide initialization failed:",e);throw e;});
   }
-  return pyodidePromise;
+  return pyTask;
 }
-
-async function callPython(req, bodyBuffer) {
-  const task = pyodideQueue.then(async () => {
-    const py = await initializePython();
-    const url = new URL(req.url || "/", "https://engine.onco.rdbiotech.org");
-    const request = {
-      method: req.method || "GET",
-      path: url.pathname,
-      query: url.searchParams.toString(),
-      content_type: req.headers["content-type"] || "application/json",
-      body: bodyBuffer.toString("utf8"),
-      authorization: req.headers.authorization || "",
-      origin: ALLOWED_ORIGIN
-    };
-    py.globals.set("onco_request_json", JSON.stringify(request));
-    return JSON.parse(await py.runPythonAsync("_onco_wsgi(onco_request_json)"));
+async function engine(method,route,payload={},queryString="") {
+  const task=pyQueue.then(async()=>{
+    const py=await initPython();
+    py.globals.set("onco_request",JSON.stringify({method,path:PREFIX+route,query:queryString,body:Object.keys(payload).length?JSON.stringify(payload):"",origin:ORIGIN}));
+    return JSON.parse(await py.runPythonAsync("_onco_call(onco_request)"));
   });
-  pyodideQueue = task.catch(() => undefined);
+  pyQueue=task.catch(()=>undefined);
   return task;
 }
-
-const server = http.createServer(async (req, res) => {
-  try {
-    const url = new URL(req.url || "/", "https://engine.onco.rdbiotech.org");
-    if (url.pathname === "/healthz") {
-      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-      return res.end(JSON.stringify({ ok: true, service: "oncoforge-python-engine", runtime: "pyodide" }));
+function enginePayload(result) { let data={};try{data=JSON.parse(result.body||"{}");}catch{}return {status:result.status,data}; }
+function email(value) {
+  const v=String(value||"").trim().toLowerCase();
+  if(v.length<5||v.length>254||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v))throw new E(422,"Enter a valid email address.","invalid");
+  return v;
+}
+async function hashPassword(value) {
+  const salt=randomBytes(16),derived=await scrypt(value,salt,64,{N:16384,r:8,p:1,maxmem:64*1024*1024});
+  return "scrypt$16384$8$1$"+salt.toString("base64")+"$"+Buffer.from(derived).toString("base64");
+}
+async function checkPassword(value,stored) {
+  const p=String(stored||"").split("$");if(p.length!==6||p[0]!=="scrypt"||p[1]!=="16384"||p[2]!=="8"||p[3]!=="1")return false;
+  const salt=Buffer.from(p[4],"base64"),expected=Buffer.from(p[5],"base64");if(salt.length!==16||expected.length!==64)return false;
+  const actual=Buffer.from(await scrypt(value,salt,64,{N:16384,r:8,p:1,maxmem:64*1024*1024}));
+  return timingSafeEqual(actual,expected);
+}
+async function projectFor(uid,pid) {
+  if(!/^[a-f0-9]{32}$/.test(String(pid||"")))throw new E(404,"Project not found.","not_found");
+  const rows=await q("SELECT id,owner_id,name,description,profile_id,created_at,updated_at FROM of_projects WHERE id=? AND owner_id=? LIMIT 1",[pid,uid]);
+  if(!rows[0])throw new E(404,"Project not found.","not_found");
+  return rows[0];
+}
+const projectView=p=>({id:p.id,name:p.name,description:p.description||"",profileId:p.profile_id,createdAt:p.created_at,updatedAt:p.updated_at});
+async function dashboard(user,selected) {
+  const [projects,reports,events]=await Promise.all([
+    q("SELECT id,name,description,profile_id,created_at,updated_at FROM of_projects WHERE owner_id=? ORDER BY updated_at DESC LIMIT 50",[user.id]),
+    q("SELECT id,title,status,created_at FROM of_missions WHERE owner_id=? ORDER BY created_at DESC LIMIT 30",[user.id]),
+    q("SELECT id,event,details_json,created_at FROM of_audit WHERE actor_id=? ORDER BY id DESC LIMIT 30",[user.id])
+  ]);
+  const chosen=projects.some(p=>p.id===selected)?selected:(projects[0]?.id||null);
+  return {projects:projects.map(projectView),reports:reports.map(r=>({id:r.id,title:r.title,createdAt:r.created_at,status:r.status})),audit:events.map(e=>{let d={};try{d=JSON.parse(e.details_json||"{}");}catch{}return{id:String(e.id),eventType:e.event,summary:e.event.replaceAll("."," ")+(d.name?": "+d.name:""),createdAt:e.created_at};}),defaultProjectId:chosen,initialProfileId:"generic_p53_loss_carcinoma"};
+}
+async function api(req,res,url,route) {
+  const method=req.method.toUpperCase(),r=route.replace(/\/+$/,"")||"/";
+  if(method==="OPTIONS"){res.writeHead(204,{"Access-Control-Allow-Origin":ORIGIN,"Access-Control-Allow-Methods":"GET, POST, DELETE, OPTIONS","Access-Control-Allow-Headers":"Content-Type, Authorization","Vary":"Origin","Content-Length":"0"});return res.end();}
+  if(!authKey(req))return send(res,401,{ok:false,error:"Unauthorized.",code:"auth"});
+  if(method==="GET"&&r==="/health"){
+    await db();
+    const e=enginePayload(await engine("GET","/health"));
+    return send(res,200,{ok:true,service:"oncoforge-api",api_version:"0.7.0",database:"ready",engine_status:e.status<400?"online":"offline",engine:e.data});
+  }
+  if(method==="GET"&&r==="/profiles"){const e=enginePayload(await engine("GET","/profiles"));return send(res,e.status,e.data);}
+  if(method==="GET"&&r==="/auth/session"){const s=await session(req);return send(res,200,{user:s?.user||null,csrfToken:s?.csrf||null});}
+  if(method==="POST"&&(r==="/auth/signup"||r==="/auth/login")){
+    const signup=r==="/auth/signup";await limit(req,signup?"signup":"login",signup?8:20,signup?3600:900);
+    const b=await body(req,16384),addr=email(b.email),password=String(b.password||"");
+    if(signup){
+      const name=String(b.display_name||"").trim();
+      if(name.length<2||name.length>80)throw new E(422,"Enter a display name between 2 and 80 characters.","invalid");
+      if(password.length<12||password.length>128||!/[A-Z]/.test(password)||!/[a-z]/.test(password)||!/[0-9]/.test(password))throw new E(422,"Use at least 12 characters with uppercase, lowercase, and a number.","invalid");
+      if(password!==String(b.password_confirmation||""))throw new E(422,"The passphrases do not match.","invalid");
+      if((await q("SELECT id FROM of_users WHERE email=? LIMIT 1",[addr])).length)return send(res,409,{ok:false,error:"exists"});
+      const uid=id(),hashed=await hashPassword(password),now=new Date(),d=await db(),conn=await d.getConnection();
+      try{await conn.beginTransaction();await conn.execute("INSERT INTO of_users(id,email,display_name,password_hash,role,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",[uid,addr,name,hashed,"researcher","active",now,now]);await conn.execute("INSERT INTO of_identities(id,user_id,provider,subject,email,created_at) VALUES(?,?,?,?,?,?)",[id(),uid,"local",addr,addr,now]);await conn.execute("INSERT INTO of_audit(actor_id,event,object_type,object_id,details_json,created_at) VALUES(?,?,?,?,?,?)",[uid,"account_created","user",uid,JSON.stringify({provider:"local"}),now]);await conn.commit();}catch(e){await conn.rollback();if(e.code==="ER_DUP_ENTRY")return send(res,409,{ok:false,error:"exists"});throw e;}finally{conn.release();}
+      await createSession(uid,res);return send(res,201,{ok:true,redirectTo:safeReturn(b.return_to)});
     }
-    if (!url.pathname.startsWith(API_PREFIX)) {
-      res.writeHead(404, { "Content-Type": "application/json" });
-      return res.end(JSON.stringify({ ok: false, error: "Not found." }));
-    }
-    if (!authorized(req)) {
-      res.writeHead(401, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-      return res.end(JSON.stringify({ ok: false, error: "Unauthorized." }));
-    }
-    const body = ["POST", "PUT", "PATCH"].includes(String(req.method).toUpperCase()) ? await readBody(req) : Buffer.alloc(0);
-    const result = await callPython(req, body);
-    const headers = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
-    for (const [key, value] of result.headers || []) {
-      const lower = String(key).toLowerCase();
-      if (["content-type", "cache-control", "access-control-allow-origin", "access-control-allow-headers", "access-control-allow-methods"].includes(lower)) {
-        headers[key] = value;
-      }
-    }
-    const response = Buffer.from(result.body || "");
-    headers["Content-Length"] = response.length;
-    res.writeHead(result.status || 500, headers);
-    res.end(response);
-  } catch (error) {
-    const status = Number(error.status || 500);
-    if (status >= 500) console.error("OncoForge engine request failed:", error);
-    if (!res.headersSent) {
-      res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-      res.end(JSON.stringify({ ok: false, error: status === 413 ? error.message : "The OncoForge computation engine could not complete the request." }));
-    } else {
-      res.end();
-    }
+    const rows=await q("SELECT id,password_hash,status FROM of_users WHERE email=? LIMIT 1",[addr]),u=rows[0];
+    if(!u||u.status!=="active"||!(await checkPassword(password,u.password_hash)))return send(res,401,{ok:false,error:"invalid"});
+    await q("UPDATE of_users SET last_login_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3) WHERE id=?",[u.id]);await audit(u.id,"account_login","user",u.id,{provider:"local"});await createSession(u.id,res);
+    return send(res,200,{ok:true,redirectTo:safeReturn(b.return_to)});
+  }
+  if(method==="POST"&&r==="/auth/logout"){const s=await session(req);if(s){await q("DELETE FROM of_sessions WHERE id=?",[s.id]);await audit(s.user.id,"account_logout","user",s.user.id);}clearCookie(res);return send(res,200,{ok:true,redirectTo:"/login/"});}
+  const s=await session(req);if(!s)throw new E(401,"Sign in to open your private OncoForge workspace.","auth");const user=s.user;
+  if(method==="GET"&&r==="/portal/initial-data")return send(res,200,await dashboard(user,url.searchParams.get("project_id")));
+  if(method==="GET"&&r==="/portal/projects"){const rows=await q("SELECT id,name,description,profile_id,created_at,updated_at FROM of_projects WHERE owner_id=? ORDER BY updated_at DESC LIMIT 100",[user.id]);return send(res,200,{projects:rows.map(projectView)});}
+  if(method==="POST"&&r==="/portal/projects"){
+    const b=await body(req,16384),name=String(b.name||"").trim(),description=String(b.description||"").trim(),profileId=String(b.profileId||"").trim();
+    if(name.length<3||name.length>140||description.length>2000)throw new E(422,"Project name or description is invalid.","invalid");
+    const profiles=enginePayload(await engine("GET","/profiles"));if(!profiles.data.profiles?.some(p=>p.id===profileId))throw new E(422,"Choose a supported OncoForge profile.","invalid");
+    const pid=id(),now=new Date();await q("INSERT INTO of_projects(id,owner_id,name,description,profile_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",[pid,user.id,name,description,profileId,now,now]);await audit(user.id,"project_created","project",pid,{name,profile_id:profileId});
+    return send(res,201,{project:{id:pid,name,description,profileId,createdAt:now.toISOString(),updatedAt:now.toISOString()}});
+  }
+  if(method==="GET"&&r.startsWith("/portal/projects/")){
+    const project=await projectFor(user.id,r.split("/").pop()),runs=await q("SELECT id,status,evidence_file_name,origin,created_at,report_json,error_text FROM of_runs WHERE project_id=? AND owner_id=? ORDER BY created_at DESC LIMIT 100",[project.id,user.id]);
+    return send(res,200,{project:projectView(project),runs:runs.map(x=>({id:x.id,status:x.status,evidenceFileName:x.evidence_file_name,origin:x.origin,createdAt:x.created_at,report:x.report_json?JSON.parse(x.report_json):{},error:x.error_text}))});
+  }
+  if(method==="POST"&&r==="/portal/missions"){
+    const b=await body(req,65536),project=await projectFor(user.id,b.project_id||b.projectId),input={...b};delete input.project_id;delete input.projectId;
+    const result=enginePayload(await engine("POST","/portal/missions",input));if(result.status>=400||!result.data.mission_id)return send(res,result.status,result.data);
+    const mid=String(result.data.mission_id);if(!/^[a-f0-9]{32}$/.test(mid))throw new E(502,"The computation engine returned an invalid mission identifier.","engine");
+    const created=new Date().toISOString(),title=String(result.data.profile?.display_name||project.name)+" mission";
+    result.data.website_record={report_id:mid,created_at:created,routes:{experiment:"/lab/oncoforge/portal/experiments/"+mid,qsa:"/lab/oncoforge/portal/qsa/"+mid,report:"/lab/oncoforge/portal/reports/"+mid,report_json:"/lab/oncoforge/api/portal/reports/"+mid}};
+    await q("INSERT INTO of_missions(id,project_id,owner_id,engine_mission_id,status,title,input_json,report_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))",[mid,project.id,user.id,mid,"completed",title,JSON.stringify(input),JSON.stringify(result.data)]);
+    await audit(user.id,"mission_completed","mission",mid,{project_id:project.id});return send(res,201,result.data);
+  }
+  if(method==="GET"&&r.startsWith("/portal/missions/")){
+    const mid=r.split("/").pop(),rows=await q("SELECT id,project_id,status,title,report_json,created_at,error_text FROM of_missions WHERE id=? AND owner_id=? LIMIT 1",[mid,user.id]);if(!rows[0])throw new E(404,"Mission not found.","not_found");
+    const x=rows[0];return send(res,200,{mission:{id:x.id,projectId:x.project_id,status:x.status,title:x.title,createdAt:x.created_at,report:x.report_json?JSON.parse(x.report_json):{},error:x.error_text}});
+  }
+  if(method==="GET"&&r.startsWith("/portal/reports/")){
+    const rid=r.split("/").pop(),rows=await q("SELECT id,project_id,title,status,report_json,created_at FROM of_missions WHERE id=? AND owner_id=? LIMIT 1",[rid,user.id]);if(!rows[0])throw new E(404,"Report not found.","not_found");
+    const x=rows[0],data={id:x.id,projectId:x.project_id,title:x.title,status:x.status,createdAt:x.created_at,report:x.report_json?JSON.parse(x.report_json):{}};
+    if(url.searchParams.get("download")==="1"){const b=Buffer.from(JSON.stringify(data,null,2));res.writeHead(200,{"Content-Type":"application/json; charset=utf-8","Content-Disposition":'attachment; filename="oncoforge-report-'+rid+'.json"',"Cache-Control":"no-store","Content-Length":b.length});return res.end(b);}
+    return send(res,200,data);
+  }
+  if(method==="POST"&&r==="/target-forge/runs"){
+    const b=await body(req,3*1024*1024),project=await projectFor(user.id,url.searchParams.get("project_id")||b.project_id),evidence=b.evidence,config=b.config&&typeof b.config==="object"&&!Array.isArray(b.config)?b.config:{};
+    if(!evidence||typeof evidence!=="object"||Array.isArray(evidence))throw new E(422,"Evidence must be a JSON object.","invalid");
+    const run=id(),fileName=path.basename(String(url.searchParams.get("file_name")||"evidence.json")).slice(0,255),origin=String(url.searchParams.get("origin")||"user-provided").slice(0,40),input={evidence,config};
+    await q("INSERT INTO of_runs(id,project_id,owner_id,status,evidence_file_name,origin,input_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))",[run,project.id,user.id,"running",fileName,origin,JSON.stringify(input)]);
+    const result=enginePayload(await engine("POST","/target-forge/runs",input));
+    if(result.status>=400||!result.data.report){const error=String(result.data.error||"Target Forge did not complete this run.");await q("UPDATE of_runs SET status='failed',error_text=?,updated_at=UTC_TIMESTAMP(3) WHERE id=?",[error,run]);await audit(user.id,"target_forge_failed","run",run,{project_id:project.id,error});return send(res,result.status>=400?result.status:502,{ok:false,website_run_id:run,run_id:run,error,details:result.data.details||[]});}
+    await q("UPDATE of_runs SET engine_run_id=?,status='complete',report_json=?,updated_at=UTC_TIMESTAMP(3) WHERE id=?",[String(result.data.run_id||""),JSON.stringify(result.data.report),run]);await audit(user.id,"target_forge_completed","run",run,{project_id:project.id,engine_run_id:result.data.run_id});
+    return send(res,201,{ok:true,website_run_id:run,run_id:run,status:"complete",report:result.data.report});
+  }
+  if(r.startsWith("/target-forge/runs/")){
+    const rid=r.split("/").pop();if(!/^[a-f0-9]{32}$/.test(rid))throw new E(404,"Run not found.","not_found");
+    if(method==="GET"){const rows=await q("SELECT id,project_id,status,evidence_file_name,origin,report_json,error_text,created_at FROM of_runs WHERE id=? AND owner_id=? LIMIT 1",[rid,user.id]);if(!rows[0])throw new E(404,"Run not found.","not_found");const x=rows[0];return send(res,200,{run:{id:x.id,project_id:x.project_id,status:x.status,evidenceFileName:x.evidence_file_name,origin:x.origin,report:x.report_json?JSON.parse(x.report_json):{},error:x.error_text,createdAt:x.created_at}});}
+    if(method==="DELETE"){const rows=await q("SELECT project_id FROM of_runs WHERE id=? AND owner_id=? LIMIT 1",[rid,user.id]);if(!rows[0])throw new E(404,"Run not found.","not_found");await q("DELETE FROM of_runs WHERE id=? AND owner_id=?",[rid,user.id]);await audit(user.id,"target_forge_deleted","run",rid,{project_id:rows[0].project_id});return send(res,200,{ok:true});}
+  }
+  throw new E(404,"Unknown OncoForge API route.","not_found");
+}
+const server=http.createServer(async(req,res)=>{
+  try{
+    const url=new URL(req.url||"/","https://onco-engine.rdbiotech.org"),p=url.pathname;
+    if(p==="/healthz")return send(res,200,{ok:true,service:"oncoforge-api-compute",runtime:"node-pyodide"});
+    if(!p.startsWith(PREFIX))return send(res,404,{ok:false,error:"Not found."});
+    return await api(req,res,url,p.slice(PREFIX.length)||"/");
+  }catch(e){
+    if(res.headersSent)return res.end();
+    const status=e instanceof E?e.status:503,message=e instanceof E?e.message:"OncoForge could not complete this request.",code=e instanceof E?e.code:"service";
+    if(status>=500)console.error("OncoForge backend error:",e);
+    return send(res,status,{ok:false,error:message,code});
   }
 });
-
-server.listen(PORT, "0.0.0.0", () => {
-  console.log("OncoForge Python computation service listening on port " + PORT);
-});
-process.on("unhandledRejection", error => console.error("Unhandled rejection:", error));
+server.listen(PORT,"0.0.0.0",()=>console.log("OncoForge API and Python computation service listening on port "+PORT));
+process.on("unhandledRejection",e=>console.error("Unhandled rejection:",e));
+process.on("uncaughtException",e=>console.error("Uncaught exception:",e));
