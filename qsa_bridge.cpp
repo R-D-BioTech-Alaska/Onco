@@ -50,13 +50,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        double probability = 0.0;
-        if (qstate_symmetry_class_probability(state, 0, &probability) != 0) {
-            const char* error = qstate_last_error();
-            std::cerr << (error ? error : "QSA probability readout failed");
-            qstate_symmetry_destroy(state);
-            return 6;
-        }
+        const double probability = qstate_symmetry_class_probability(state, 0);
         qstate_symmetry_destroy(state);
 
         if (!std::isfinite(probability) || probability < 0.0 || probability > 1.0 + 1e-12) {
