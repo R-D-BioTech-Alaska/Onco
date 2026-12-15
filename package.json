@@ -5,7 +5,7 @@
   "type": "module",
   "engines": { "node": ">=22" },
   "scripts": {
-    "build": "node -e \"console.log('OncoForge API and Python engine build ready')\"",
+    "build": "chmod 755 native/onco_qsa_cli && node -e \"console.log('OncoForge API, QSA bridge and Python engine build ready')\"",
     "start": "node server.mjs"
   },
   "dependencies": {
