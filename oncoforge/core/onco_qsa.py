@@ -144,7 +144,14 @@ def run_logic_gate_qsa(
         try:
             runtime_version = metadata.version("qubit-state-algebra")
         except metadata.PackageNotFoundError:
-            runtime_version = "not_recorded"
+            try:
+                from qsa import __version__ as runtime_version
+            except Exception:
+                runtime_version = "not_recorded"
+        try:
+            receipt["runtime_backend"] = str(getattr(SymmetryState, "__onco_backend__", "python-package"))
+        except Exception:
+            receipt["runtime_backend"] = "python-package"
         receipt["runtime_version"] = runtime_version
         marked_count = len(marked)
         unmarked_count = logical_states - marked_count
