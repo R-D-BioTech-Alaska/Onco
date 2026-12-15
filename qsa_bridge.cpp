@@ -49,8 +49,14 @@ int main(int argc, char** argv) {
             }
         }
 
-        const double probability = qstate_symmetry_class_probability(state, 0);
+        double probability = 0.0;
+        const int probability_status = qstate_symmetry_class_probability(state, 0, &probability);
         qstate_symmetry_destroy(state);
+        if (probability_status != 0) {
+            const char* error = qstate_last_error();
+            std::cerr << (error ? error : "QSA probability readout failed");
+            return 6;
+        }
 
         if (!std::isfinite(probability) || probability < 0.0 || probability > 1.0 + 1e-12) {
             std::cerr << "QSA returned an invalid probability";
