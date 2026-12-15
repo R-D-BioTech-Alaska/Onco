@@ -12,7 +12,11 @@ const PORT = Number(process.env.PORT || 3000);
 const PREFIX = "/lab/oncoforge/api";
 const API_KEY = process.env.ONCOFORGE_API_KEY || "";
 const ORIGIN = process.env.ONCOFORGE_ALLOWED_ORIGIN || "https://onco.rdbiotech.org";
-const COOKIE = "oncoforge_session";
+const COOKIE = "__Host-oncoforge_session";
+const PSH_CLIENT_ID = process.env.PSH_OAUTH_CLIENT_ID || "oncoforge";
+const PSH_AUTH_URL = process.env.PSH_OAUTH_AUTHORIZATION_URL || "https://publicsciencehub.org/research/oncoforge-sso.php";
+const PSH_TOKEN_URL = process.env.PSH_OAUTH_TOKEN_URL || "https://publicsciencehub.org/research/oncoforge-sso.php?action=token";
+const PSH_REDIRECT_URI = process.env.PSH_OAUTH_REDIRECT_URI || "https://onco.rdbiotech.org/sso/callback";
 const IDLE_MS = 30 * 60 * 1000;
 const ABSOLUTE_MS = 12 * 60 * 60 * 1000;
 const scrypt = promisify(scryptCallback);
@@ -76,8 +80,8 @@ function cookies(header) {
   for(const part of String(header||"").split(";")){const i=part.indexOf("=");if(i>0)out[part.slice(0,i).trim()]=decodeURIComponent(part.slice(i+1).trim());}
   return out;
 }
-function setCookie(res,token) { res.setHeader("Set-Cookie",COOKIE+"="+token+"; Domain=.rdbiotech.org; Path=/; Max-Age=43200; Secure; HttpOnly; SameSite=Lax"); }
-function clearCookie(res) { res.setHeader("Set-Cookie",COOKIE+"=; Domain=.rdbiotech.org; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax"); }
+function setCookie(res,token) { res.setHeader("Set-Cookie",COOKIE+"="+token+"; Path=/; Max-Age=43200; Secure; HttpOnly; SameSite=Lax"); }
+function clearCookie(res) { res.setHeader("Set-Cookie",COOKIE+"=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax"); }
 async function createSession(uid,res) {
   const token=randomBytes(32).toString("hex"),csrf=randomBytes(32).toString("hex"),now=new Date(),expires=new Date(Date.now()+ABSOLUTE_MS);
   await q("INSERT INTO of_sessions(id,user_id,token_hash,csrf_token,created_at,last_seen_at,expires_at) VALUES(?,?,?,?,?,?,?)",[id(),uid,sha(token),csrf,now,now,expires]);
@@ -218,6 +222,68 @@ async function api(req,res,url,route) {
     return send(res,200,{ok:true,service:"oncoforge-api",api_version:"0.7.0",database:"ready",engine_status:e.status<400?"online":"offline",engine:e.data});
   }
   if(method==="GET"&&r==="/profiles"){const e=enginePayload(await engine("GET","/profiles"));return send(res,e.status,e.data);}
+  if(method==="GET"&&r==="/auth/sso/start"){
+    if(String(process.env.PSH_OAUTH_CLIENT_ID||PSH_CLIENT_ID)!==PSH_CLIENT_ID)throw new E(503,"Public Science Hub SSO client configuration is invalid.","sso");
+    const state=randomBytes(32).toString("hex");
+    const verifier=randomBytes(32).toString("base64url");
+    const challenge=createHash("sha256").update(verifier).digest("base64url");
+    const nonce=randomBytes(24).toString("base64url");
+    const created=new Date(),expires=new Date(Date.now()+5*60*1000);
+    await q("INSERT INTO of_oauth_states(id,provider,state_hash,nonce,code_verifier,return_to,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?)",[id(),"publicsciencehub",sha(state),nonce,verifier,"/workspace/",created,expires]);
+    const authorize=new URL(PSH_AUTH_URL);
+    authorize.searchParams.set("action","authorize");
+    authorize.searchParams.set("client_id",PSH_CLIENT_ID);
+    authorize.searchParams.set("redirect_uri",PSH_REDIRECT_URI);
+    authorize.searchParams.set("state",state);
+    authorize.searchParams.set("code_challenge",challenge);
+    authorize.searchParams.set("code_challenge_method","S256");
+    return send(res,200,{authorization_url:authorize.toString()});
+  }
+  if(method==="GET"&&r==="/auth/sso/callback"){
+    const code=String(url.searchParams.get("code")||""),state=String(url.searchParams.get("state")||"");
+    if(!/^[a-f0-9]{64}$/.test(code)||!/^[a-f0-9]{64}$/.test(state))throw new E(400,"Public Science Hub authorization response is invalid.","sso");
+    const states=await q("SELECT id,code_verifier,return_to FROM of_oauth_states WHERE provider=? AND state_hash=? AND expires_at>UTC_TIMESTAMP(3) LIMIT 1",["publicsciencehub",sha(state)]);
+    const saved=states[0];
+    if(!saved)throw new E(401,"Public Science Hub sign-in expired. Start again.","sso");
+    await q("DELETE FROM of_oauth_states WHERE id=?",[saved.id]);
+    const response=await fetch(PSH_TOKEN_URL,{
+      method:"POST",
+      headers:{"Content-Type":"application/json","Accept":"application/json"},
+      body:JSON.stringify({client_id:PSH_CLIENT_ID,code,redirect_uri:PSH_REDIRECT_URI,code_verifier:saved.code_verifier}),
+      signal:AbortSignal.timeout(15000)
+    });
+    let claims={};try{claims=await response.json();}catch{}
+    if(!response.ok||claims.iss!=="https://publicsciencehub.org"||claims.aud!==PSH_CLIENT_ID||!/^[a-f0-9]{32}$/.test(String(claims.sub||""))||!/^[a-z0-9][a-z0-9_-]{2,29}$/i.test(String(claims.handle||""))){
+      throw new E(401,String(claims.error||"Public Science Hub could not verify this sign-in."),"sso");
+    }
+    let linked=await q("SELECT u.id,u.status FROM of_identities i JOIN of_users u ON u.id=i.user_id WHERE i.provider=? AND i.subject=? LIMIT 1",["publicsciencehub",claims.sub]);
+    let userId=linked[0]?.id||null;
+    if(linked[0]&&linked[0].status!=="active")throw new E(403,"This OncoForge identity is disabled.","sso");
+    if(!userId){
+      const createdAt=new Date(),generatedPassword=randomBytes(48).toString("hex");
+      const passwordHash=await hashPassword(generatedPassword);
+      const syntheticEmail="psh-"+claims.sub+"@identity.invalid";
+      const connection=await (await db()).getConnection();
+      try{
+        await connection.beginTransaction();
+        const [existing]=await connection.execute("SELECT u.id,u.status FROM of_identities i JOIN of_users u ON u.id=i.user_id WHERE i.provider=? AND i.subject=? LIMIT 1",["publicsciencehub",claims.sub]);
+        if(existing.length){
+          userId=existing[0].id;
+          if(existing[0].status!=="active")throw new E(403,"This OncoForge identity is disabled.","sso");
+        }else{
+          userId=id();
+          await connection.execute("INSERT INTO of_users(id,email,display_name,password_hash,role,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",[userId,syntheticEmail,String(claims.handle).slice(0,80),passwordHash,"researcher","active",createdAt,createdAt]);
+          await connection.execute("INSERT INTO of_identities(id,user_id,provider,subject,email,created_at) VALUES(?,?,?,?,?,?)",[id(),userId,"publicsciencehub",claims.sub,null,createdAt]);
+          await connection.execute("INSERT INTO of_audit(actor_id,event,object_type,object_id,details_json,created_at) VALUES(?,?,?,?,?,?)",[userId,"account_linked","identity",claims.sub,JSON.stringify({provider:"publicsciencehub",handle:claims.handle}),createdAt]);
+        }
+        await connection.commit();
+      }catch(error){await connection.rollback();throw error;}finally{connection.release();}
+    }
+    await q("UPDATE of_users SET display_name=?,last_login_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3) WHERE id=?",[String(claims.handle).slice(0,80),userId]);
+    await audit(userId,"account_login","user",userId,{provider:"publicsciencehub",subject:claims.sub});
+    await createSession(userId,res);
+    return send(res,200,{ok:true,redirectTo:safeReturn(saved.return_to),provider:"publicsciencehub",user:{id:userId,display_name:claims.handle}});
+  }
   if(method==="GET"&&r==="/auth/session"){const s=await session(req);return send(res,200,{user:s?.user||null,csrfToken:s?.csrf||null});}
   if(method==="POST"&&(r==="/auth/signup"||r==="/auth/login")){
     const signup=r==="/auth/signup";await limit(req,signup?"signup":"login",signup?8:20,signup?3600:900);
