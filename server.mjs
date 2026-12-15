@@ -5,9 +5,11 @@ import { fileURLToPath } from "node:url";
 import { randomBytes, createHash, createHmac, timingSafeEqual, scrypt as scryptCallback } from "node:crypto";
 import { promisify } from "node:util";
 import mysql from "mysql2/promise";
+import { spawnSync } from "node:child_process";
 import { loadPyodide } from "pyodide";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const QSA_BINARY = path.join(ROOT,"native","onco_qsa_cli");
 const PORT = Number(process.env.PORT || 3000);
 const PREFIX = "/lab/oncoforge/api";
 const API_KEY = process.env.ONCOFORGE_API_KEY || "";
@@ -32,6 +34,18 @@ const safeReturn = value => {
   return s.startsWith("/") && !s.startsWith("//") && !s.includes("\r") && !s.includes("\n") ? s : "/workspace/";
 };
 const sqlTime = value => new Date(String(value).replace(" ", "T") + (String(value).endsWith("Z") ? "" : "Z")).getTime();
+function runNativeQsa(qubits,marked,unmarked,iterations) {
+  const result=spawnSync(QSA_BINARY,[String(Number(qubits)),String(Number(marked)),String(Number(unmarked)),String(Number(iterations))],{
+    encoding:"utf8",
+    timeout:15000,
+    maxBuffer:1024*1024
+  });
+  if(result.error)throw result.error;
+  if(result.status!==0)throw new Error(String(result.stderr||"Native QSA execution failed.").slice(0,1000));
+  const probability=Number(String(result.stdout||"").trim());
+  if(!Number.isFinite(probability)||probability<0||probability>1+1e-12)throw new Error("Native QSA returned an invalid probability.");
+  return probability;
+}
 
 function dbPool() {
   if (pool) return pool;
@@ -134,6 +148,32 @@ const PY_BOOT = [
   "os.environ['ONCOFORGE_OUTPUT_DIR'] = str(onco_output)",
   "os.environ['ONCOFORGE_ALLOWED_ORIGINS'] = str(onco_origin)",
   "os.makedirs(os.environ['ONCOFORGE_OUTPUT_DIR'], exist_ok=True)",
+  "if onco_qsa_available:",
+  "    qsa_module = types.ModuleType('qsa')",
+  "    qsa_module.__version__ = '0.3.0'",
+  "    qsa_module.__onco_backend__ = 'native-qstate-c-api'",
+  "    class _OncoForgeSymmetryState:",
+  "        __onco_backend__ = 'native-qstate-c-api'",
+  "        def __init__(self, qubits, counts):",
+  "            self.qubits = int(qubits)",
+  "            self.counts = [int(value) for value in counts]",
+  "            self.phase_count = 0",
+  "            self.reflection_count = 0",
+  "        @classmethod",
+  "        def from_counts(cls, qubits, counts):",
+  "            return cls(qubits, counts)",
+  "        def phase(self, class_index, angle):",
+  "            if int(class_index) != 0 or abs(abs(float(angle)) - 3.141592653589793) > 1e-12:",
+  "                raise ValueError('OncoForge native QSA bridge supports the marked-class pi phase used by this receipt.')",
+  "            self.phase_count += 1",
+  "        def reflect(self):",
+  "            self.reflection_count += 1",
+  "        def class_probability(self, class_index):",
+  "            if int(class_index) != 0 or self.phase_count != self.reflection_count:",
+  "                raise ValueError('OncoForge native QSA bridge received an unsupported operation sequence.')",
+  "            return float(onco_qsa_native(self.qubits, self.counts[0], self.counts[1], self.reflection_count))",
+  "    qsa_module.SymmetryState = _OncoForgeSymmetryState",
+  "    sys.modules['qsa'] = qsa_module",
   "from oncoforge.web_api import PortalAPI, PortalAPIConfig",
   "_onco = PortalAPI(PortalAPIConfig.from_env())",
   "def _onco_call(request_json):",
@@ -165,6 +205,11 @@ async function initPython() {
       py.globals.set("onco_key",API_KEY);
       py.globals.set("onco_output",process.env.ONCOFORGE_OUTPUT_DIR||"/tmp/oncoforge-output");
       py.globals.set("onco_origin",ORIGIN);
+      let qsaAvailable=false;
+      try { await fs.access(QSA_BINARY); qsaAvailable=true; } catch {}
+      py.globals.set("onco_qsa_available",qsaAvailable);
+      py.globals.set("onco_qsa_native",runNativeQsa);
+      console.log("OncoForge QSA native bridge:",qsaAvailable?"available":"not installed; classical fallback active");
       await py.runPythonAsync(PY_BOOT);
       return py;
     })().catch(e=>{pyTask=null;console.error("Pyodide initialization failed:",e);throw e;});
